@@ -1,3 +1,6 @@
+.nuget/
+.local/
+Library/
 bin/
 obj/
 *.db
