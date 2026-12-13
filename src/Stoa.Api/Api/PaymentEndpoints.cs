@@ -17,6 +17,29 @@ public static class PaymentEndpoints
     {
         app.MapPost("/payments", CreatePayment);
         app.MapPost("/payments/{id:guid}/{action}", TransitionPayment);
+        app.MapGet("/payments", ListPayments);
+        app.MapGet("/payments/{id:guid}", GetPaymentById);
+        app.MapGet("/payments/{id:guid}/events", GetPaymentEvents);
+    }
+    private static IResult ListPayments(string? status, PaymentReadStore readStore) =>
+        Results.Ok(readStore.List(status));
+    private static IResult GetPaymentById(Guid id, PaymentReadStore readStore)
+    {
+        var payment = readStore.GetById(id);
+        return payment is null ? Results.NotFound(new { error = "Payment not found."}) : Results.Ok(payment);
+    }
+    private static IResult GetPaymentEvents(Guid id, IEventStore eventStore)
+    {
+        var events = eventStore.LoadStream(id);
+        return events.Count == 0
+        ? Results.NotFound(new { error = "Payment not found."})
+        : Results.Ok(events.Select((e, i) => new
+        {
+           version = i + 1,
+           eventType = e.GetType().Name,
+           occurredAt = e.OccurredAt,
+           data = (object)e
+        }));
     }
 
     private static IResult CreatePayment(CreatePaymentRequest request, HttpRequest httpRequest, IPaymentStore store)

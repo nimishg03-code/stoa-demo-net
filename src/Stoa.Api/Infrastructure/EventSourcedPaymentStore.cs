@@ -77,25 +77,32 @@ public sealed class EventSourcedPaymentStore : IPaymentStore
             insertKey.Parameters.AddWithValue("@created_at", now.ToString("O"));
             insertKey.ExecuteNonQuery();
         }
+        var created = Payment.Rehydrate([createdEvent]);
+        PaymentReadStore.Project(connection, tx, created);
         tx.Commit();
-        return new CreatePaymentResult(CreatePaymentStatus.Created, Payment.Rehydrate([createdEvent]));
+        return new CreatePaymentResult(CreatePaymentStatus.Created, created);
     }
     public TransitionResult Transition(Guid id, PaymentAction action)
     {
         const int maxAttmempts = 3;
         for (var attempt = 0; attempt < maxAttmempts; attempt++)
         {
-            var history = _eventStore.LoadStream(id);
+            using var connection = _eventStore.OpenConnection();
+            using var tx = connection.BeginTransaction(IsolationLevel.Serializable);
+
+            var history = SqliteEventStore.LoadStream(connection, id, tx);
             if(history.Count == 0) return new TransitionResult(TransitionStatus.NotFound, null);
             var payment = Payment.Rehydrate(history);
             if(!payment.TryDecide(action, DateTimeOffset.UtcNow, out var newEvent))
             {
                 return new TransitionResult(TransitionStatus.InvalidTransition, null);
             }
-            var appendResult = _eventStore.Append(id, payment.Version, [newEvent!]);
+            var appendResult = SqliteEventStore.Append(connection, tx, id, payment.Version, [newEvent!]);
             if(appendResult == AppendResult.Succeeded)
             {
                 var updated = Payment.Rehydrate([.. history, newEvent!]);
+                PaymentReadStore.Project(connection, tx, updated);
+                tx.Commit();
                 return new TransitionResult(TransitionStatus.Succeeded, updated);
             }   
         }
