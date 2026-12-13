@@ -8,6 +8,8 @@ var connectionString = builder.Configuration.GetConnectionString("Payments") ?? 
 builder.Services.AddSingleton(_ => new SqliteEventStore(connectionString));
 builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<SqliteEventStore>());
 builder.Services.AddSingleton<PaymentReadStore>();
+builder.Services.AddSingleton<IBankingRailClient, MockBankingRailClient>();
+builder.Services.AddSingleton<PaymentSettlementSaga>();
 builder.Services.AddSingleton<IPaymentStore, EventSourcedPaymentStore>();
 builder.Services.ConfigureHttpJsonOptions(options => 
      options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));

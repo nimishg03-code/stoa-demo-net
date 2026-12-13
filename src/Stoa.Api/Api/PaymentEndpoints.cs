@@ -17,6 +17,7 @@ public static class PaymentEndpoints
     {
         app.MapPost("/payments", CreatePayment);
         app.MapPost("/payments/{id:guid}/{action}", TransitionPayment);
+        app.MapPost("/payments/{id:guid}/settle", SettlePayment);
         app.MapGet("/payments", ListPayments);
         app.MapGet("/payments/{id:guid}", GetPaymentById);
         app.MapGet("/payments/{id:guid}/events", GetPaymentEvents);
@@ -83,6 +84,23 @@ public static class PaymentEndpoints
             TransitionStatus.InvalidTransition => Results.Conflict(new { error = $"Cannot '{action}' payment in its current state."}),
             TransitionStatus.ConcurrencyConflict => Results.Conflict(new {error = "Payment was modified concurrently, Please retry."}),
             _ => Results.StatusCode(StatusCodes.Status500InternalServerError),
+        };
+    }
+    private static IResult SettlePayment(Guid id, HttpRequest httpRequest, PaymentSettlementSaga saga)
+    {
+        var simulateFailure = httpRequest.Headers.TryGetValue("X-Simulate-Failure", out var flag) 
+        && bool.TryParse(flag.FirstOrDefault(), out var parsed)
+        && parsed;
+
+        var result = saga.Settle(id, simulateFailure);
+        return result.Status switch{
+            SagaStatus.Completed => Results.Ok(PaymentResponse.From(result.Payment!)),
+            SagaStatus.Compensated => Results.Json(new {error = "Banking rail failed: payment compensated to Fail."
+            , payment = PaymentResponse.From(result.Payment!)}, statusCode: StatusCodes.Status422UnprocessableEntity),
+            SagaStatus.NotFound => Results.NotFound(new { error = "Payment Not Found."}),
+            SagaStatus.InvalidTransition => Results.Conflict(new {error = "Only Created payments can be settled."}),
+            SagaStatus.ConcurrencyConflict => Results.Conflict(new { error = "Payment was modified concurrently. Please retry."}),
+            _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
         };
     }
 
