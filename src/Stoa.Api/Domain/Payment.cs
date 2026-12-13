@@ -1,32 +1,5 @@
 namespace Stoa.Api.Domain;
 
-// Core payment entity.
-// TODO: Define sealed record Payment with Id, Amount (decimal), Currency, State, CreatedAt, UpdatedAt.
-// TODO: Add Payment.Create(amount, currency) and WithState(nextState).
-/*public sealed record Payment(
-    Guid Id,
-    decimal Amount,
-    string Currency,
-    PaymentState State,
-    DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt)
-{
-    public static Payment Create(decimal amount, string currency)
-    {
-        var now = DateTimeOffset.UtcNow;
-        return new Payment(
-            Guid.NewGuid(),
-            amount,
-            currency.Trim().ToUpperInvariant(),
-            PaymentState.Created,
-            now,
-            now);
-    }
-    public Payment WithState(PaymentState nextState)
-    {
-        return this with { State = nextState, UpdatedAt = DateTimeOffset.UtcNow };
-    }
-}*/
 public sealed class Payment
 {
     public Guid Id { get; private set; }

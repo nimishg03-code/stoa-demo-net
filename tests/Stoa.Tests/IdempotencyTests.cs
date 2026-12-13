@@ -9,7 +9,7 @@ using Stoa.Api.Domain;
 namespace Stoa.Tests;
 
 // Tests for POST /payments validation, idempotency replay, body mismatch, and concurrency.
-public sealed class IdempotencyTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class IdempotencyTests : IClassFixture<TestApiFactory>
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -18,7 +18,7 @@ public sealed class IdempotencyTests : IClassFixture<WebApplicationFactory<Progr
 
     private readonly HttpClient _client;
 
-    public IdempotencyTests(WebApplicationFactory<Program> factory)
+    public IdempotencyTests(TestApiFactory factory)
     {
         _client = factory.CreateClient();
     }

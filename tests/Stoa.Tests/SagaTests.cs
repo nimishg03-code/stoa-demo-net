@@ -8,7 +8,7 @@ using Stoa.Api.Domain;
 
 namespace Stoa.Tests;
 
-public sealed class SagaTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class SagaTests : IClassFixture<TestApiFactory>
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -16,7 +16,7 @@ public sealed class SagaTests : IClassFixture<WebApplicationFactory<Program>>
     };
     private readonly HttpClient _client;
 
-    public SagaTests(WebApplicationFactory<Program> factory)
+    public SagaTests(TestApiFactory factory)
     {
         _client = factory.CreateClient();
     }

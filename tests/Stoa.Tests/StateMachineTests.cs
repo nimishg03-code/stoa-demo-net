@@ -9,7 +9,7 @@ using Stoa.Api.Domain;
 namespace Stoa.Tests;
 
 // Tests for payment state machine rules (domain unit tests + HTTP endpoint integration tests).
-public sealed class StateMachineTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class StateMachineTests : IClassFixture<TestApiFactory>
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -18,7 +18,7 @@ public sealed class StateMachineTests : IClassFixture<WebApplicationFactory<Prog
 
     private readonly HttpClient _client;
 
-    public StateMachineTests(WebApplicationFactory<Program> factory)
+    public StateMachineTests(TestApiFactory factory)
     {
         _client = factory.CreateClient();
     }

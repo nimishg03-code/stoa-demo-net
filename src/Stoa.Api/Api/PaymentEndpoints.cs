@@ -1,9 +1,6 @@
 namespace Stoa.Api.Api;
 using Stoa.Api.Domain;
 using Stoa.Api.Infrastructure;
-// Minimal API endpoint mappings for payments.
-// TODO: Map POST /payments (validate Idempotency-Key header, Amount > 0, return 201/200/400/422).
-// TODO: Map POST /payments/{id}/{action} (parse action, apply state machine, return 200/400/404/409).
 public static class PaymentEndpoints
 {
     private static readonly IReadOnlyDictionary<string, PaymentAction> ActionMap = 
@@ -27,13 +24,13 @@ public static class PaymentEndpoints
     private static IResult GetPaymentById(Guid id, PaymentReadStore readStore)
     {
         var payment = readStore.GetById(id);
-        return payment is null ? Results.NotFound(new { error = "Payment not found."}) : Results.Ok(payment);
+        return payment is null ? Results.NotFound(new { error = "Payment Not Found."}) : Results.Ok(payment);
     }
     private static IResult GetPaymentEvents(Guid id, IEventStore eventStore)
     {
         var events = eventStore.LoadStream(id);
         return events.Count == 0
-        ? Results.NotFound(new { error = "Payment not found."})
+        ? Results.NotFound(new { error = "Payment Not Found."})
         : Results.Ok(events.Select((e, i) => new
         {
            version = i + 1,
@@ -80,7 +77,7 @@ public static class PaymentEndpoints
         return result.Status switch
         {
             TransitionStatus.Succeeded => Results.Ok(PaymentResponse.From(result.Payment!)),
-            TransitionStatus.NotFound => Results.NotFound(new { error = "Payment Not found."}),
+            TransitionStatus.NotFound => Results.NotFound(new { error = "Payment Not Found."}),
             TransitionStatus.InvalidTransition => Results.Conflict(new { error = $"Cannot '{action}' payment in its current state."}),
             TransitionStatus.ConcurrencyConflict => Results.Conflict(new {error = "Payment was modified concurrently, Please retry."}),
             _ => Results.StatusCode(StatusCodes.Status500InternalServerError),

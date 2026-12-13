@@ -25,7 +25,4 @@ public sealed record Money
         return new Money(amount, normalizedCurrency);
     }
 }
-// Immutable Money value object (Amount > 0, 3-letter uppercase ISO Currency).
-// TODO: Define sealed record Money with validated Amount and normalized Currency.
-// TODO: Add Money.Create(decimal amount, string currency) or validate in constructor.
 

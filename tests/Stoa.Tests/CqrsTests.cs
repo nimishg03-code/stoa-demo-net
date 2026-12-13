@@ -8,7 +8,7 @@ using Stoa.Api.Infrastructure;
 
 namespace Stoa.Tests;
 
-public sealed class CqrsTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class CqrsTests : IClassFixture<TestApiFactory>
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -16,7 +16,7 @@ public sealed class CqrsTests : IClassFixture<WebApplicationFactory<Program>>
     };
     private readonly HttpClient _client;
     
-    public CqrsTests(WebApplicationFactory<Program> factory)
+    public CqrsTests(TestApiFactory factory)
     {
         _client = factory.CreateClient();
     }

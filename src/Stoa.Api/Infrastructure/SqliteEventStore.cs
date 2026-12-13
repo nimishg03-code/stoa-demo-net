@@ -35,7 +35,7 @@ public sealed class SqliteEventStore : IEventStore
     public AppendResult Append(Guid aggregateId, int expectedVersion, IReadOnlyList<PaymentEvent> newEvents)
     {
         using var connection = OpenConnection();
-        using var tx = connection.BeginTransaction(IsolationLevel.Serializable);
+        using var tx = connection.BeginTransaction(deferred: false);
         var result = Append(connection, tx, aggregateId, expectedVersion, newEvents);
         if(result == AppendResult.Succeeded)
         {

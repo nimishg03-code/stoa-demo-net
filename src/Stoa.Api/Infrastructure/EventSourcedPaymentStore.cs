@@ -27,7 +27,7 @@ public sealed class EventSourcedPaymentStore : IPaymentStore
     {
         var money = Money.Create(amount, currency);
         using var connection = _eventStore.OpenConnection();
-        using var tx = connection.BeginTransaction(IsolationLevel.Serializable);
+        using var tx = connection.BeginTransaction(deferred: false);
 
         using (var checkCmd = connection.CreateCommand())
         {
@@ -84,11 +84,11 @@ public sealed class EventSourcedPaymentStore : IPaymentStore
     }
     public TransitionResult Transition(Guid id, PaymentAction action)
     {
-        const int maxAttmempts = 3;
-        for (var attempt = 0; attempt < maxAttmempts; attempt++)
+        const int maxAttempts = 3;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             using var connection = _eventStore.OpenConnection();
-            using var tx = connection.BeginTransaction(IsolationLevel.Serializable);
+            using var tx = connection.BeginTransaction(deferred: false);
 
             var history = SqliteEventStore.LoadStream(connection, id, tx);
             if(history.Count == 0) return new TransitionResult(TransitionStatus.NotFound, null);

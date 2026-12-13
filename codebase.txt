@@ -1,0 +1,1457 @@
+===== DECISIONS.md =====
+# Architecture & Design Decisions
+
+> Drafted for interview defense. Edit or expand any entry as you refine the system.
+
+## 1. `Money` as a Validated `sealed record` Value Object
+- **Chose:** Immutable `sealed record Money(decimal Amount, string Currency)` that validates `Amount > 0` and normalizes `Currency` to a 3-letter uppercase ISO code on creation.
+- **Alternative:** Passing raw `decimal amount` and `string currency` across domain and store methods.
+- **Trade-off:** Eliminates primitive obsession and gives free value-based equality (`==`) for idempotency checks, at the cost of a small mapping step at the API boundary.
+
+## 2. `Decide` / `Apply` Separation on `Payment` Aggregate
+- **Chose:** Pure `Decide` methods validate commands against `PaymentStateMachine` and return new domain events; `Apply` folds historical events into state without validation.
+- **Alternative:** Mutating `State` directly inside command methods and emitting events as a side effect.
+- **Trade-off:** Enables deterministic, side-effect-free unit tests (`given events -> when command -> then events`), at the cost of slightly more boilerplate than a CRUD entity.
+
+## 3. Optimistic Concurrency via `PRIMARY KEY (aggregate_id, version)`
+- **Chose:** Expected-version check enforced by the database primary key on `(aggregate_id, version)` in `payment_events`.
+- **Alternative:** Pessimistic row locks (`SELECT ... FOR UPDATE`) or an application-level `Lock`.
+- **Trade-off:** Scales across multiple API instances without holding locks, at the cost of clients/callers needing to handle `409 Conflict` when two writers race on the same aggregate.
+
+## 4. Co-located `idempotency_keys` Table in the Same Transaction
+- **Chose:** Store `idempotency_keys` in SQLite and insert into it inside the same transaction as `PaymentCreated` (`version = 1`).
+- **Alternative:** Scanning/indexing `payment_events` payloads by `idempotency_key`.
+- **Trade-off:** Preserves `O(1)` key lookup and `422` body-mismatch detection without scanning event JSON, while keeping `CreateOrGet` atomic.
+
+## 5. Full Event Fold Without Snapshots
+- **Chose:** Rehydrate `Payment` by folding all events from `version = 1`.
+- **Alternative:** Periodic state snapshots every N events.
+- **Trade-off:** Simple (KISS) and bug-free because payment streams are tiny (2–4 events); snapshots can be added later if aggregate streams ever grow long.
+
+
+===== src/Stoa.Api/Api/PaymentContracts.cs =====
+namespace Stoa.Api.Api;
+using Stoa.Api.Domain;
+
+public sealed record CreatePaymentRequest(decimal Amount, string Currency);
+
+public sealed record PaymentResponse(
+    Guid Id,
+    decimal Amount,
+    string Currency,
+    PaymentState State,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt)
+{
+    public static PaymentResponse From(Payment payment) => 
+        new(
+            payment.Id,
+            payment.Amount.Amount,
+            payment.Amount.Currency,
+            payment.State,
+            payment.CreatedAt,
+            payment.UpdatedAt);
+}
+===== src/Stoa.Api/Api/PaymentEndpoints.cs =====
+namespace Stoa.Api.Api;
+using Stoa.Api.Domain;
+using Stoa.Api.Infrastructure;
+public static class PaymentEndpoints
+{
+    private static readonly IReadOnlyDictionary<string, PaymentAction> ActionMap = 
+        new Dictionary<string, PaymentAction>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["authorize"] = PaymentAction.Authorize,
+            ["capture"] = PaymentAction.Capture,
+            ["fail"] = PaymentAction.Fail,
+        };
+    public static void MapPaymentEndpoints(this IEndpointRouteBuilder app)
+    {
+        app.MapPost("/payments", CreatePayment);
+        app.MapPost("/payments/{id:guid}/{action}", TransitionPayment);
+        app.MapPost("/payments/{id:guid}/settle", SettlePayment);
+        app.MapGet("/payments", ListPayments);
+        app.MapGet("/payments/{id:guid}", GetPaymentById);
+        app.MapGet("/payments/{id:guid}/events", GetPaymentEvents);
+    }
+    private static IResult ListPayments(string? status, PaymentReadStore readStore) =>
+        Results.Ok(readStore.List(status));
+    private static IResult GetPaymentById(Guid id, PaymentReadStore readStore)
+    {
+        var payment = readStore.GetById(id);
+        return payment is null ? Results.NotFound(new { error = "Payment Not Found."}) : Results.Ok(payment);
+    }
+    private static IResult GetPaymentEvents(Guid id, IEventStore eventStore)
+    {
+        var events = eventStore.LoadStream(id);
+        return events.Count == 0
+        ? Results.NotFound(new { error = "Payment Not Found."})
+        : Results.Ok(events.Select((e, i) => new
+        {
+           version = i + 1,
+           eventType = e.GetType().Name,
+           occurredAt = e.OccurredAt,
+           data = (object)e
+        }));
+    }
+
+    private static IResult CreatePayment(CreatePaymentRequest request, HttpRequest httpRequest, IPaymentStore store)
+    {
+        if(!httpRequest.Headers.TryGetValue("Idempotency-Key", out var keyValues) || string.IsNullOrWhiteSpace(keyValues.FirstOrDefault()))
+        {
+            return Results.BadRequest(new { error = "Idempotency-Key header is required."});
+        }
+
+        var idempotencyKey = keyValues.First()!.Trim();
+        try
+        {
+            _ = Money.Create(request.Amount, request.Currency);
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message});
+        }
+        var result = store.CreateOrGet(idempotencyKey, request.Amount, request.Currency);
+
+        return result.Status switch
+        {
+            CreatePaymentStatus.Created => Results.Created($"/payments/{result.Payment!.Id}",
+            PaymentResponse.From(result.Payment)),
+            CreatePaymentStatus.Replayed => Results.Ok(PaymentResponse.From(result.Payment!)),
+            CreatePaymentStatus.KeyConflict => Results.UnprocessableEntity(new { error = "Idempotency-Key already used with different request."}),
+            _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+        };
+    }
+    private static IResult TransitionPayment(Guid id, string action, IPaymentStore store)
+    {
+        if(!ActionMap.TryGetValue(action, out var parsedAction))
+        {
+            return Results.BadRequest(new { error = $"Unknown action '{action}'."});
+        }
+        var result = store.Transition(id, parsedAction);
+        return result.Status switch
+        {
+            TransitionStatus.Succeeded => Results.Ok(PaymentResponse.From(result.Payment!)),
+            TransitionStatus.NotFound => Results.NotFound(new { error = "Payment Not Found."}),
+            TransitionStatus.InvalidTransition => Results.Conflict(new { error = $"Cannot '{action}' payment in its current state."}),
+            TransitionStatus.ConcurrencyConflict => Results.Conflict(new {error = "Payment was modified concurrently, Please retry."}),
+            _ => Results.StatusCode(StatusCodes.Status500InternalServerError),
+        };
+    }
+    private static IResult SettlePayment(Guid id, HttpRequest httpRequest, PaymentSettlementSaga saga)
+    {
+        var simulateFailure = httpRequest.Headers.TryGetValue("X-Simulate-Failure", out var flag) 
+        && bool.TryParse(flag.FirstOrDefault(), out var parsed)
+        && parsed;
+
+        var result = saga.Settle(id, simulateFailure);
+        return result.Status switch{
+            SagaStatus.Completed => Results.Ok(PaymentResponse.From(result.Payment!)),
+            SagaStatus.Compensated => Results.Json(new {error = "Banking rail failed: payment compensated to Fail."
+            , payment = PaymentResponse.From(result.Payment!)}, statusCode: StatusCodes.Status422UnprocessableEntity),
+            SagaStatus.NotFound => Results.NotFound(new { error = "Payment Not Found."}),
+            SagaStatus.InvalidTransition => Results.Conflict(new {error = "Only Created payments can be settled."}),
+            SagaStatus.ConcurrencyConflict => Results.Conflict(new { error = "Payment was modified concurrently. Please retry."}),
+            _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+        };
+    }
+
+}
+
+===== src/Stoa.Api/Domain/Money.cs =====
+namespace Stoa.Api.Domain;
+using System.Text.Json.Serialization;
+public sealed record Money 
+{
+    public decimal Amount { get; }
+    public string Currency { get; }
+
+    [JsonConstructor]
+    private Money(decimal amount, string currency)
+    {
+        Amount = amount;
+        Currency = currency;
+    }
+    public static Money Create(decimal amount, string currency)
+    {
+        if (amount <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(amount), "Amount must be greater than 0.");
+        }
+        var normalizedCurrency = (currency??string.Empty).Trim().ToUpperInvariant();
+        if (normalizedCurrency.Length != 3 || !normalizedCurrency.All(char.IsLetter))
+        {
+            throw new ArgumentException("Currency must be a 3-letter uppercase ISO currency code.", nameof(currency));
+        }
+        return new Money(amount, normalizedCurrency);
+    }
+}
+
+
+===== src/Stoa.Api/Domain/Payment.cs =====
+namespace Stoa.Api.Domain;
+
+public sealed class Payment
+{
+    public Guid Id { get; private set; }
+    public Money Amount{ get; private set ;} = null!;
+    public PaymentState State { get; private set; }
+    public int Version { get; private set; }
+    public DateTimeOffset CreatedAt { get; private set; }
+    public DateTimeOffset UpdatedAt { get; private set; }
+
+    private Payment() {}
+
+    public static Payment Rehydrate(IEnumerable<PaymentEvent> events)
+    {
+        var payment = new Payment();
+        foreach (var @event in events)
+        {
+            payment.Apply(@event);
+        }
+        return payment;
+    }
+    private void Apply(PaymentEvent @event)
+    {
+        switch(@event)
+        {
+            case PaymentCreated e:
+                Id = e.AggregateId;
+                Amount = e.Amount;
+                State = PaymentState.Created;
+                CreatedAt = e.OccurredAt;
+                UpdatedAt = e.OccurredAt;
+                break;
+            case PaymentAuthorized e:
+                State = PaymentState.Authorized;
+                UpdatedAt = e.OccurredAt;
+                break;
+            case PaymentCaptured e:
+                State = PaymentState.Captured;
+                UpdatedAt = e.OccurredAt;
+                break;
+            case PaymentFailed e:
+                State = PaymentState.Failed;
+                UpdatedAt = e.OccurredAt;
+                break;
+        }
+        Version++;
+    }
+    public static PaymentCreated Create(Guid id, Money amount, DateTimeOffset now) => new(id, amount, now);
+    public bool TryDecide(PaymentAction action, DateTimeOffset now, out PaymentEvent? newEvent)
+    {
+        if(!PaymentStateMachine.TryTransition(State, action, out _))
+        {
+            newEvent = null;
+            return false;
+        }
+        newEvent = action switch
+        {
+            PaymentAction.Authorize => new PaymentAuthorized(Id, now),
+            PaymentAction.Capture => new PaymentCaptured(Id, now),
+            PaymentAction.Fail => new PaymentFailed(Id, now),
+            _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unsupported action.")
+        };
+        return true;
+    }
+}
+===== src/Stoa.Api/Domain/PaymentAction.cs =====
+namespace Stoa.Api.Domain;
+public enum PaymentAction {
+    Authorize,
+    Capture,
+    Fail
+}
+
+===== src/Stoa.Api/Domain/PaymentEvents.cs =====
+namespace Stoa.Api.Domain;
+public abstract record PaymentEvent(Guid AggregateId, DateTimeOffset OccurredAt);
+public sealed record PaymentCreated(Guid AggregateId, Money Amount, DateTimeOffset OccurredAt)
+    : PaymentEvent(AggregateId, OccurredAt);
+public sealed record PaymentAuthorized(Guid AggregateId, DateTimeOffset OccurredAt) : PaymentEvent(AggregateId, OccurredAt);
+public sealed record PaymentCaptured(Guid AggregateId, DateTimeOffset OccurredAt) : PaymentEvent(AggregateId, OccurredAt);
+public sealed record PaymentFailed(Guid AggregateId, DateTimeOffset OccurredAt) : PaymentEvent(AggregateId, OccurredAt);
+
+
+===== src/Stoa.Api/Domain/PaymentState.cs =====
+namespace Stoa.Api.Domain;
+public enum PaymentState {
+     Created, 
+     Authorized, 
+     Captured, 
+     Failed 
+    }
+
+===== src/Stoa.Api/Domain/PaymentStateMachine.cs =====
+namespace Stoa.Api.Domain;
+
+public static class PaymentStateMachine
+{
+    private static readonly IReadOnlyDictionary<(PaymentState Current, PaymentAction Action), PaymentState> AllowedTransitions =
+    new Dictionary<(PaymentState, PaymentAction), PaymentState>
+    {
+        [(PaymentState.Created, PaymentAction.Authorize)] = PaymentState.Authorized,
+        [(PaymentState.Authorized, PaymentAction.Capture)] = PaymentState.Captured,
+        [(PaymentState.Created, PaymentAction.Fail)] = PaymentState.Failed,
+        [(PaymentState.Authorized, PaymentAction.Fail)] = PaymentState.Failed
+    };
+    public static bool TryTransition(PaymentState current, PaymentAction action, out PaymentState nextState) =>
+        AllowedTransitions.TryGetValue((current, action), out nextState);
+}
+===== src/Stoa.Api/Infrastructure/BankingRailClient.cs =====
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public interface IBankingRailClient
+{
+    bool Settle(Payment payment, bool simulateFailure);
+}
+
+// Simulated External Banking rail (like Stripe) with a failure switch for live demo.
+
+public sealed class MockBankingRailClient : IBankingRailClient
+{
+    public bool Settle(Payment payment, bool simulateFailure)
+    {
+        if(simulateFailure || payment.Amount.Amount == 999m)
+        {
+            return false;
+        }
+        return true;
+    }
+}
+===== src/Stoa.Api/Infrastructure/EventSourcedPaymentStore.cs =====
+using System.Data;
+using System.Globalization;
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public sealed class EventSourcedPaymentStore : IPaymentStore
+{
+    private readonly SqliteEventStore _eventStore;
+    public EventSourcedPaymentStore(SqliteEventStore eventStore)
+    {
+        _eventStore = eventStore;
+        using var connection = _eventStore.OpenConnection();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                KEY TEXT PRIMARY KEY,
+                amount TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                payment_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+        """;
+        cmd.ExecuteNonQuery();
+    }
+    public CreatePaymentResult CreateOrGet(string idempotencyKey, decimal amount, string currency)
+    {
+        var money = Money.Create(amount, currency);
+        using var connection = _eventStore.OpenConnection();
+        using var tx = connection.BeginTransaction(deferred: false);
+
+        using (var checkCmd = connection.CreateCommand())
+        {
+            checkCmd.Transaction = tx;
+            checkCmd.CommandText = "SELECT amount, currency, payment_id FROM idempotency_keys WHERE key = @key;";
+            checkCmd.Parameters.AddWithValue("@key", idempotencyKey);
+
+            using var reader = checkCmd.ExecuteReader();
+            if(reader.Read())
+            {
+                var existingMoney = Money.Create(
+                    decimal.Parse(reader.GetString(0), CultureInfo.InvariantCulture), reader.GetString(1));
+                var paymentId = Guid.Parse(reader.GetString(2));
+
+                if(existingMoney == money)
+                {
+                    var history = SqliteEventStore.LoadStream(connection, paymentId, tx);
+                    return new CreatePaymentResult(CreatePaymentStatus.Replayed, Payment.Rehydrate(history));
+                }
+                return new CreatePaymentResult(CreatePaymentStatus.KeyConflict, null);
+            }
+        }
+        var now = DateTimeOffset.UtcNow;
+        var createdEvent = Payment.Create(Guid.NewGuid(), money , now);
+        var appendResult = SqliteEventStore.Append(
+            connection,
+            tx,
+            createdEvent.AggregateId,
+            expectedVersion: 0,
+            [createdEvent]
+        );
+        if (appendResult == AppendResult.ConcurrencyConflict) 
+        {
+            return new CreatePaymentResult(CreatePaymentStatus.KeyConflict, null);
+        }
+        using (var insertKey = connection.CreateCommand())
+        {
+            insertKey.Transaction = tx;
+            insertKey.CommandText = """
+                INSERT INTO idempotency_keys (key, amount, currency, payment_id, created_at)
+                VALUES (@key, @amount, @currency, @payment_id, @created_at);
+            """;
+            insertKey.Parameters.AddWithValue("@key", idempotencyKey);
+            insertKey.Parameters.AddWithValue("@amount", money.Amount.ToString(CultureInfo.InvariantCulture));
+            insertKey.Parameters.AddWithValue("@currency", money.Currency);
+            insertKey.Parameters.AddWithValue("@payment_id", createdEvent.AggregateId.ToString());
+            insertKey.Parameters.AddWithValue("@created_at", now.ToString("O"));
+            insertKey.ExecuteNonQuery();
+        }
+        var created = Payment.Rehydrate([createdEvent]);
+        PaymentReadStore.Project(connection, tx, created);
+        tx.Commit();
+        return new CreatePaymentResult(CreatePaymentStatus.Created, created);
+    }
+    public TransitionResult Transition(Guid id, PaymentAction action)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            using var connection = _eventStore.OpenConnection();
+            using var tx = connection.BeginTransaction(deferred: false);
+
+            var history = SqliteEventStore.LoadStream(connection, id, tx);
+            if(history.Count == 0) return new TransitionResult(TransitionStatus.NotFound, null);
+            var payment = Payment.Rehydrate(history);
+            if(!payment.TryDecide(action, DateTimeOffset.UtcNow, out var newEvent))
+            {
+                return new TransitionResult(TransitionStatus.InvalidTransition, null);
+            }
+            var appendResult = SqliteEventStore.Append(connection, tx, id, payment.Version, [newEvent!]);
+            if(appendResult == AppendResult.Succeeded)
+            {
+                var updated = Payment.Rehydrate([.. history, newEvent!]);
+                PaymentReadStore.Project(connection, tx, updated);
+                tx.Commit();
+                return new TransitionResult(TransitionStatus.Succeeded, updated);
+            }   
+        }
+        return new TransitionResult(TransitionStatus.ConcurrencyConflict, null);
+    }
+}
+===== src/Stoa.Api/Infrastructure/IEventStore.cs =====
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public enum AppendResult
+{
+    Succeeded,
+    ConcurrencyConflict
+}
+
+public interface IEventStore
+{
+    IReadOnlyList<PaymentEvent> LoadStream(Guid aggregateId);
+    AppendResult Append(Guid aggregateId, int expectedVersion, IReadOnlyList<PaymentEvent> newEvents);
+}
+===== src/Stoa.Api/Infrastructure/IPaymentStore.cs =====
+namespace Stoa.Api.Infrastructure;
+using Stoa.Api.Domain;
+public enum CreatePaymentStatus{
+    Created,
+    Replayed,
+    KeyConflict
+};
+public sealed record CreatePaymentResult(CreatePaymentStatus Status, Payment? Payment);
+public enum TransitionStatus{
+    Succeeded,
+    NotFound,
+    InvalidTransition,
+    ConcurrencyConflict
+};
+public sealed record TransitionResult(TransitionStatus Status, Payment? Payment);
+
+public interface IPaymentStore
+{
+    CreatePaymentResult CreateOrGet(string idempotencyKey, decimal amount, string currency);
+    TransitionResult Transition(Guid id, PaymentAction action);
+}
+===== src/Stoa.Api/Infrastructure/PaymentEventSerializer.cs =====
+using System.Text.Json;
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public static class PaymentEventSerializer 
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly IReadOnlyDictionary<string, Type> EventTypes = new Dictionary<string, Type>
+    {
+        [nameof(PaymentCreated)] = typeof(PaymentCreated),
+        [nameof(PaymentAuthorized)] = typeof(PaymentAuthorized),
+        [nameof(PaymentCaptured)] = typeof(PaymentCaptured),
+        [nameof(PaymentFailed)] = typeof(PaymentFailed),
+    };
+    public static (string EventType, string Payload) Serialize(PaymentEvent @event)
+    {
+        var type = @event.GetType();
+        return (type.Name, JsonSerializer.Serialize(@event, type, JsonOptions));
+    }
+    public static PaymentEvent Deserialize(string eventType, string payload)
+    {
+        if(!EventTypes.TryGetValue(eventType, out var type))
+        {
+            throw new InvalidOperationException($"Unknown event type '{eventType}'.");
+        }
+        return (PaymentEvent)(JsonSerializer.Deserialize(payload, type, JsonOptions)
+        ?? throw new InvalidOperationException($"Failed to deserialize {eventType}."));
+    }
+}
+===== src/Stoa.Api/Infrastructure/PaymentReadStore.cs =====
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public sealed record PaymentSummary(
+    Guid Id,
+    decimal Amount,
+    string Currency,
+    string Status,
+    DateTimeOffset UpdatedAt
+);
+
+//CQRS Read-Side -> Maintains and Queries the denormalized payment_read_model table
+public sealed class PaymentReadStore
+{
+    private readonly SqliteEventStore _eventStore;
+    public PaymentReadStore(SqliteEventStore eventStore)
+    {
+        _eventStore = eventStore;
+
+        using var connection = _eventStore.OpenConnection();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS payment_read_model (
+                payment_id TEXT PRIMARY KEY,
+                amount TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+        """;
+        cmd.ExecuteNonQuery();
+    }
+    // Projection: Upsert the latest state whenever a write comit happens
+    internal static void Project(SqliteConnection connection, SqliteTransaction tx, Payment payment)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO payment_read_model(payment_id, amount, currency, status, updated_at)
+            VALUES(@id, @amount, @currency, @status, @updatedAt)
+            ON CONFLICT(payment_id) DO UPDATE SET
+            status = excluded.status,
+            updated_at = excluded.updated_at;
+        """;
+        cmd.Parameters.AddWithValue("@id", payment.Id.ToString());
+        cmd.Parameters.AddWithValue("@amount", payment.Amount.Amount.ToString(CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("@currency", payment.Amount.Currency);
+        cmd.Parameters.AddWithValue("@status", payment.State.ToString());
+        cmd.Parameters.AddWithValue("@updatedAt", payment.UpdatedAt.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+    
+    public PaymentSummary? GetById(Guid id)
+    {
+        using var connection = _eventStore.OpenConnection();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT payment_id, amount, currency, status, updated_at FROM payment_read_model WHERE payment_id = @id";
+        cmd.Parameters.AddWithValue("@id", id.ToString());
+
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadRow(reader) : null;
+    }
+    
+    public IReadOnlyList<PaymentSummary> List(string? status = null)
+    {
+        using var connection = _eventStore.OpenConnection();
+        using var cmd = connection.CreateCommand();
+
+        if(string.IsNullOrWhiteSpace(status))
+        {
+            cmd.CommandText = "SELECT payment_id, amount, currency, status, updated_at FROM payment_read_model ORDER BY updated_at DESC;";
+        }
+        else
+        {
+            cmd.CommandText = "SELECT payment_id, amount, currency, status, updated_at FROM payment_read_model WHERE status = @status COLLATE NOCASE ORDER BY updated_at DESC;";
+            cmd.Parameters.AddWithValue("@status", status.Trim());
+        }
+        var items = new List<PaymentSummary>();
+        using var reader = cmd.ExecuteReader();
+        while(reader.Read())
+        {
+            items.Add(ReadRow(reader));
+        }
+        return items;
+    }
+    private static PaymentSummary ReadRow(SqliteDataReader reader) =>
+        new(
+            Guid.Parse(reader.GetString(0)),
+            decimal.Parse(reader.GetString(1), CultureInfo.InvariantCulture),
+            reader.GetString(2),
+            reader.GetString(3),
+            DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture)
+        );
+}
+===== src/Stoa.Api/Infrastructure/PaymentSettlementSaga.cs =====
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public enum SagaStatus 
+{
+    Completed,
+    Compensated,
+    NotFound,
+    InvalidTransition,
+    ConcurrencyConflict
+}
+
+public sealed record SagaResult(SagaStatus Status, Payment? Payment);
+
+// Co-ordinating a 2 step settlement across the local store and third party banking rail, with compensation
+
+public sealed class PaymentSettlementSaga(IPaymentStore store, IBankingRailClient bankingRail)
+{
+    public SagaResult Settle(Guid paymentId, bool simulateFailure)
+    {
+        //Step 1 - Reserve funds internally (Created -> Authorized)
+        var auth = store.Transition(paymentId, PaymentAction.Authorize);
+        if(auth.Status != TransitionStatus.Succeeded)
+        {
+            return auth.Status switch
+            {
+                TransitionStatus.NotFound => new(SagaStatus.NotFound, null),
+                TransitionStatus.InvalidTransition => new(SagaStatus.InvalidTransition, null),
+                _ => new(SagaStatus.ConcurrencyConflict, null)
+            };
+        }
+        
+        //Step 2 - Call external banking rail outside any DB transaction
+        var bankSucceeded = bankingRail.Settle(auth.Payment!, simulateFailure);
+        if(bankSucceeded)
+        {
+            var captured = store.Transition(paymentId, PaymentAction.Capture);
+            return captured.Status == TransitionStatus.Succeeded
+            ? new(SagaStatus.Completed, captured.Payment)
+            : new(SagaStatus.ConcurrencyConflict, null);
+        }
+        //Compensation: Bank Failed, so revert the authorization (Authorized -> Failed).
+            var failed = store.Transition(paymentId, PaymentAction.Fail);
+            return failed.Status == TransitionStatus.Succeeded
+            ? new(SagaStatus.Compensated, failed.Payment)
+            : new(SagaStatus.ConcurrencyConflict, null);
+    }
+}
+===== src/Stoa.Api/Infrastructure/SqliteEventStore.cs =====
+using System.Data;
+using Microsoft.Data.Sqlite;
+using Stoa.Api.Domain;
+
+namespace Stoa.Api.Infrastructure;
+
+public sealed class SqliteEventStore : IEventStore
+{
+    private const int SqliteConstraintError = 19;
+    private readonly string _connectionString;
+
+    public SqliteEventStore(string connectionString)
+    {
+        _connectionString = connectionString;
+
+        using var connection = OpenConnection();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS payment_events (
+            aggregate_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            PRIMARY KEY (aggregate_id, version)
+            );
+        """;
+        cmd.ExecuteNonQuery();
+    }
+    public IReadOnlyList<PaymentEvent> LoadStream(Guid aggregateId)
+    {
+        using var connection = OpenConnection();
+        return LoadStream(connection, aggregateId, tx: null);
+    }
+    public AppendResult Append(Guid aggregateId, int expectedVersion, IReadOnlyList<PaymentEvent> newEvents)
+    {
+        using var connection = OpenConnection();
+        using var tx = connection.BeginTransaction(deferred: false);
+        var result = Append(connection, tx, aggregateId, expectedVersion, newEvents);
+        if(result == AppendResult.Succeeded)
+        {
+            tx.Commit();
+        }
+        return result;
+    }
+    internal static IReadOnlyList<PaymentEvent> LoadStream(SqliteConnection connection, Guid aggregateId, SqliteTransaction? tx)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT event_type, payload
+            FROM payment_events
+            WHERE aggregate_id = @id
+            ORDER BY version ASC
+            """;
+        cmd.Parameters.AddWithValue("@id", aggregateId.ToString());
+
+        var events = new List<PaymentEvent>();
+        using var reader = cmd.ExecuteReader();
+        while(reader.Read())
+        {
+            events.Add(PaymentEventSerializer.Deserialize(reader.GetString(0), reader.GetString(1)));
+        }
+        return events;
+    }
+
+    internal static AppendResult Append(
+        SqliteConnection connection,
+        SqliteTransaction tx,
+        Guid aggregateId,
+        int expectedVersion,
+        IReadOnlyList<PaymentEvent> newEvents)
+    {
+        var nextVersion = expectedVersion;
+        try
+        {
+            foreach (var @event in newEvents)
+            {
+                nextVersion++;
+                var (eventType, payload) = PaymentEventSerializer.Serialize(@event);
+
+                using var cmd = connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO payment_events (aggregate_id, version, event_type, payload, occurred_at)
+                    VALUES (@aggregateId, @version, @eventType, @payload, @occurredAt)
+                """;
+                cmd.Parameters.AddWithValue("@aggregateId", aggregateId.ToString());
+                cmd.Parameters.AddWithValue("@version", nextVersion);
+                cmd.Parameters.AddWithValue("@eventType", eventType);
+                cmd.Parameters.AddWithValue("@payload", payload);
+                cmd.Parameters.AddWithValue("@occurredAt", @event.OccurredAt.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
+            return AppendResult.Succeeded;
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == SqliteConstraintError)
+        {
+            return AppendResult.ConcurrencyConflict;
+        }
+    }
+    internal SqliteConnection OpenConnection()
+    {
+        var connection = new SqliteConnection(_connectionString);
+        connection.Open();
+
+        using var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;";
+        pragma.ExecuteNonQuery();
+        return connection;
+    }
+}
+===== src/Stoa.Api/obj/Debug/net11.0/.NETCoreApp,Version=v11.0.AssemblyAttributes.cs =====
+// <autogenerated />
+using System;
+using System.Reflection;
+[assembly: global::System.Runtime.Versioning.TargetFrameworkAttribute(".NETCoreApp,Version=v11.0", FrameworkDisplayName = ".NET 11.0")]
+
+===== src/Stoa.Api/obj/Debug/net11.0/Stoa.Api.AssemblyInfo.cs =====
+//------------------------------------------------------------------------------
+// <auto-generated>
+//     This code was generated by a tool.
+//
+//     Changes to this file may cause incorrect behavior and will be lost if
+//     the code is regenerated.
+// </auto-generated>
+//------------------------------------------------------------------------------
+
+using System;
+using System.Reflection;
+
+[assembly: System.Reflection.AssemblyCompanyAttribute("Stoa.Api")]
+[assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
+[assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+bb2c3f65f3ac46b6c403d9f04cf9001b8d164e2c")]
+[assembly: System.Reflection.AssemblyProductAttribute("Stoa.Api")]
+[assembly: System.Reflection.AssemblyTitleAttribute("Stoa.Api")]
+[assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
+
+// Generated by the MSBuild WriteCodeFragment class.
+
+
+===== src/Stoa.Api/obj/Debug/net11.0/Stoa.Api.GlobalUsings.g.cs =====
+// <auto-generated/>
+global using Microsoft.AspNetCore.Builder;
+global using Microsoft.AspNetCore.Hosting;
+global using Microsoft.AspNetCore.Http;
+global using Microsoft.AspNetCore.Routing;
+global using Microsoft.Extensions.Configuration;
+global using Microsoft.Extensions.DependencyInjection;
+global using Microsoft.Extensions.Hosting;
+global using Microsoft.Extensions.Logging;
+global using System;
+global using System.Collections.Generic;
+global using System.IO;
+global using System.Linq;
+global using System.Net.Http;
+global using System.Net.Http.Json;
+global using System.Threading;
+global using System.Threading.Tasks;
+
+===== src/Stoa.Api/Program.cs =====
+// Application entry point and Minimal API composition root.
+using Stoa.Api.Api;
+using Stoa.Api.Infrastructure;
+using System.Text.Json.Serialization;
+var builder = WebApplication.CreateBuilder(args);
+
+var connectionString = builder.Configuration.GetConnectionString("Payments") ?? "Data Source=stoa.db";
+builder.Services.AddSingleton(_ => new SqliteEventStore(connectionString));
+builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<SqliteEventStore>());
+builder.Services.AddSingleton<PaymentReadStore>();
+builder.Services.AddSingleton<IBankingRailClient, MockBankingRailClient>();
+builder.Services.AddSingleton<PaymentSettlementSaga>();
+builder.Services.AddSingleton<IPaymentStore, EventSourcedPaymentStore>();
+builder.Services.ConfigureHttpJsonOptions(options => 
+     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+
+var app = builder.Build();
+
+app.Services.GetRequiredService<PaymentReadStore>();
+app.MapPaymentEndpoints();
+app.Run();
+
+public partial class Program;
+
+
+===== src/Stoa.Api/Stoa.Api.csproj =====
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+
+</Project>
+
+
+===== tests/Stoa.Tests/CqrsTests.cs =====
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Stoa.Api.Api;
+using Stoa.Api.Infrastructure;
+
+namespace Stoa.Tests;
+
+public sealed class CqrsTests : IClassFixture<TestApiFactory>
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+    private readonly HttpClient _client;
+    
+    public CqrsTests(TestApiFactory factory)
+    {
+        _client = factory.CreateClient();
+    }
+
+    [Fact]
+    public async Task GetById_AfterAuthorize_ReturnsProjectedStatus()
+    {
+        var created = await CreatePaymentAsync(120m, "USD");
+        await _client.PostAsync($"/payments/{created.Id}/authorize", null);
+
+        var response = await _client.GetAsync($"/payments/{created.Id}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var summary = await response.Content.ReadFromJsonAsync<PaymentSummary>(JsonOptions);
+        Assert.Equal(created.Id, summary!.Id);
+        Assert.Equal("Authorized", summary.Status);
+    }
+    [Fact]
+    public async Task List_FilterByStatus_ReturnsOnlyMatchingPayments()
+    {
+        var created = await CreatePaymentAsync(80m, "EUR");
+        await _client.PostAsync($"/payments/{created.Id}/authorize", null);
+        await _client.PostAsync($"/payments/{created.Id}/capture", null);
+
+        var response = await _client.GetAsync("/payments?status=captured");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var items = await response.Content.ReadFromJsonAsync<List<PaymentSummary>>(JsonOptions);
+        Assert.Contains(items!, p => p.Id == created.Id && p.Status == "Captured");
+    }
+
+    [Fact]
+    public async Task GetEvents_AfterTransitions_ReturnsOrderedAuditStream()
+    {
+        var created = await CreatePaymentAsync(50m, "GBP");
+        await _client.PostAsync($"/payments/{created.Id}/authorize", null);
+
+        var response = await _client.GetAsync($"/payments/{created.Id}/events");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var events = await response.Content.ReadFromJsonAsync<List<JsonElement>>(JsonOptions);
+        Assert.Equal(2, events!.Count);
+        Assert.Equal("PaymentCreated", events[0].GetProperty("eventType").GetString());
+        Assert.Equal("PaymentAuthorized", events[1].GetProperty("eventType").GetString());
+    }
+    private async Task<PaymentResponse> CreatePaymentAsync(decimal amount, string currency)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/payments")
+        {
+            Content = JsonContent.Create(new CreatePaymentRequest(amount, currency))
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+        var response = await _client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions))!;
+    }
+}
+===== tests/Stoa.Tests/EventSourcingTests.cs =====
+using Stoa.Api.Domain;
+using Stoa.Api.Infrastructure;
+
+namespace Stoa.Tests;
+
+// Tests for Money value object, Payment aggregate Decide/Apply/Rehydrate, and SqliteEventStore concurrency.
+public sealed class EventSourcingTests : IDisposable
+{
+    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"stoa-es-{Guid.NewGuid():N}.db");
+
+    public void Dispose()
+    {
+        if (File.Exists(_dbPath))
+        {
+            File.Delete(_dbPath);
+        }
+    }
+
+    // Money value object tests
+    [Fact]
+    public void Money_Create_NormalizesCurrencyAndSupportsValueEquality()
+    {
+        var a = Money.Create(100.50m, " usd ");
+        var b = Money.Create(100.50m, "USD");
+
+        Assert.Equal("USD", a.Currency);
+        Assert.Equal(a, b);
+    }
+
+    [Theory]
+    [InlineData(0, "USD")]
+    [InlineData(-5, "USD")]
+    [InlineData(10, "")]
+    [InlineData(10, "US")]
+    [InlineData(10, "123")]
+    [InlineData(10, "USDX")]
+    public void Money_Create_InvalidInputs_ThrowArgumentException(decimal amount, string currency)
+    {
+        Assert.ThrowsAny<ArgumentException>(() => Money.Create(amount, currency));
+    }
+
+    // Payment aggregate Decide/Apply/Rehydrate tests
+    [Fact]
+    public void Payment_Rehydrate_FoldsEventsAndTracksVersion()
+    {
+        var id = Guid.NewGuid();
+        var t0 = DateTimeOffset.UtcNow;
+        var events = new PaymentEvent[]
+        {
+            Payment.Create(id, Money.Create(50m, "EUR"), t0),
+            new PaymentAuthorized(id, t0.AddSeconds(1)),
+            new PaymentCaptured(id, t0.AddSeconds(2))
+        };
+
+        var payment = Payment.Rehydrate(events);
+
+        Assert.Equal(id, payment.Id);
+        Assert.Equal(Money.Create(50m, "EUR"), payment.Amount);
+        Assert.Equal(PaymentState.Captured, payment.State);
+        Assert.Equal(3, payment.Version);
+    }
+
+    [Fact]
+    public void Payment_TryDecide_ValidAction_ProducesEventWithoutMutatingState()
+    {
+        var id = Guid.NewGuid();
+        var t0 = DateTimeOffset.UtcNow;
+        var payment = Payment.Rehydrate([Payment.Create(id, Money.Create(25m, "USD"), t0)]);
+
+        var ok = payment.TryDecide(PaymentAction.Authorize, t0.AddSeconds(1), out var newEvent);
+
+        Assert.True(ok);
+        Assert.IsType<PaymentAuthorized>(newEvent);
+        Assert.Equal(PaymentState.Created, payment.State);
+        Assert.Equal(1, payment.Version);
+    }
+
+    [Fact]
+    public void Payment_TryDecide_IllegalAction_ReturnsFalseAndNoEvent()
+    {
+        var id = Guid.NewGuid();
+        var payment = Payment.Rehydrate([Payment.Create(id, Money.Create(25m, "USD"), DateTimeOffset.UtcNow)]);
+
+        var ok = payment.TryDecide(PaymentAction.Capture, DateTimeOffset.UtcNow, out var newEvent);
+
+        Assert.False(ok);
+        Assert.Null(newEvent);
+    }
+
+    // SqliteEventStore optimistic concurrency tests
+    [Fact]
+    public void SqliteEventStore_AppendWithStaleExpectedVersion_ReturnsConcurrencyConflict()
+    {
+        var store = new SqliteEventStore($"Data Source={_dbPath}");
+        var id = Guid.NewGuid();
+        var t0 = DateTimeOffset.UtcNow;
+
+        var first = store.Append(id, expectedVersion: 0, [Payment.Create(id, Money.Create(10m, "USD"), t0)]);
+        Assert.Equal(AppendResult.Succeeded, first);
+
+        // Two writers both think the stream is at version 1
+        var writerA = store.Append(id, expectedVersion: 1, [new PaymentAuthorized(id, t0.AddSeconds(1))]);
+        var writerB = store.Append(id, expectedVersion: 1, [new PaymentFailed(id, t0.AddSeconds(2))]);
+
+        Assert.Equal(AppendResult.Succeeded, writerA);
+        Assert.Equal(AppendResult.ConcurrencyConflict, writerB);
+
+        var stream = store.LoadStream(id);
+        Assert.Equal(2, stream.Count);
+        Assert.IsType<PaymentCreated>(stream[0]);
+        Assert.IsType<PaymentAuthorized>(stream[1]);
+    }
+}
+
+===== tests/Stoa.Tests/IdempotencyTests.cs =====
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Stoa.Api.Api;
+using Stoa.Api.Domain;
+
+namespace Stoa.Tests;
+
+// Tests for POST /payments validation, idempotency replay, body mismatch, and concurrency.
+public sealed class IdempotencyTests : IClassFixture<TestApiFactory>
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly HttpClient _client;
+
+    public IdempotencyTests(TestApiFactory factory)
+    {
+        _client = factory.CreateClient();
+    }
+
+    [Fact]
+    public async Task CreatePayment_MissingIdempotencyKey_Returns400BadRequest()
+    {
+        var response = await _client.PostAsJsonAsync("/payments", new CreatePaymentRequest(100m, "USD"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-10.50)]
+    public async Task CreatePayment_NonPositiveAmount_Returns400BadRequest(decimal amount)
+    {
+        var response = await PostPaymentAsync(Guid.NewGuid().ToString(), amount, "USD");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task CreatePayment_SameKeySameBody_Returns200WithOriginalPayment()
+    {
+        var key = Guid.NewGuid().ToString();
+
+        var firstResponse = await PostPaymentAsync(key, 42.50m, "USD");
+        Assert.Equal(HttpStatusCode.Created, firstResponse.StatusCode);
+        var first = await firstResponse.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+
+        // Replay with normalized-equivalent currency
+        var secondResponse = await PostPaymentAsync(key, 42.50m, " usd ");
+        Assert.Equal(HttpStatusCode.OK, secondResponse.StatusCode);
+        var second = await secondResponse.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+
+        Assert.Equal(first!.Id, second!.Id);
+        Assert.Equal(PaymentState.Created, second.State);
+    }
+
+    [Fact]
+    public async Task CreatePayment_SameKeyDifferentBody_Returns422UnprocessableEntity()
+    {
+        var key = Guid.NewGuid().ToString();
+
+        var firstResponse = await PostPaymentAsync(key, 100m, "USD");
+        Assert.Equal(HttpStatusCode.Created, firstResponse.StatusCode);
+
+        var differentAmount = await PostPaymentAsync(key, 200m, "USD");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, differentAmount.StatusCode);
+
+        var differentCurrency = await PostPaymentAsync(key, 100m, "EUR");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, differentCurrency.StatusCode);
+    }
+
+    [Fact]
+    public async Task CreatePayment_ConcurrentSameKey_CreatesOnlyOnce()
+    {
+        var key = Guid.NewGuid().ToString();
+
+        var tasks = Enumerable.Range(0, 20)
+            .Select(_ => PostPaymentAsync(key, 75m, "USD"))
+            .ToArray();
+
+        var responses = await Task.WhenAll(tasks);
+
+        Assert.Equal(1, responses.Count(r => r.StatusCode == HttpStatusCode.Created));
+        Assert.Equal(19, responses.Count(r => r.StatusCode == HttpStatusCode.OK));
+
+        var ids = new HashSet<Guid>();
+        foreach (var response in responses)
+        {
+            var body = await response.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+            ids.Add(body!.Id);
+        }
+
+        Assert.Single(ids);
+    }
+
+    private async Task<HttpResponseMessage> PostPaymentAsync(string idempotencyKey, decimal amount, string currency)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/payments")
+        {
+            Content = JsonContent.Create(new CreatePaymentRequest(amount, currency))
+        };
+        request.Headers.Add("Idempotency-Key", idempotencyKey);
+
+        return await _client.SendAsync(request);
+    }
+}
+
+===== tests/Stoa.Tests/obj/Debug/net11.0/.NETCoreApp,Version=v11.0.AssemblyAttributes.cs =====
+// <autogenerated />
+using System;
+using System.Reflection;
+[assembly: global::System.Runtime.Versioning.TargetFrameworkAttribute(".NETCoreApp,Version=v11.0", FrameworkDisplayName = ".NET 11.0")]
+
+===== tests/Stoa.Tests/obj/Debug/net11.0/Stoa.Tests.AssemblyInfo.cs =====
+//------------------------------------------------------------------------------
+// <auto-generated>
+//     This code was generated by a tool.
+//
+//     Changes to this file may cause incorrect behavior and will be lost if
+//     the code is regenerated.
+// </auto-generated>
+//------------------------------------------------------------------------------
+
+using System;
+using System.Reflection;
+
+[assembly: System.Reflection.AssemblyCompanyAttribute("Stoa.Tests")]
+[assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
+[assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+bb2c3f65f3ac46b6c403d9f04cf9001b8d164e2c")]
+[assembly: System.Reflection.AssemblyProductAttribute("Stoa.Tests")]
+[assembly: System.Reflection.AssemblyTitleAttribute("Stoa.Tests")]
+[assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
+
+// Generated by the MSBuild WriteCodeFragment class.
+
+
+===== tests/Stoa.Tests/obj/Debug/net11.0/Stoa.Tests.GlobalUsings.g.cs =====
+// <auto-generated/>
+global using System;
+global using System.Collections.Generic;
+global using System.IO;
+global using System.Linq;
+global using System.Net.Http;
+global using System.Net.Http.Json;
+global using System.Threading;
+global using System.Threading.Tasks;
+global using Xunit;
+
+===== tests/Stoa.Tests/SagaTests.cs =====
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Stoa.Api.Api;
+using Stoa.Api.Domain;
+
+namespace Stoa.Tests;
+
+public sealed class SagaTests : IClassFixture<TestApiFactory>
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+    private readonly HttpClient _client;
+
+    public SagaTests(TestApiFactory factory)
+    {
+        _client = factory.CreateClient();
+    }
+
+    [Fact]
+    public async Task Settle_HappyPath_AuthorizesThenCaptures()
+    {
+        var created = await CreatePaymentAsync(100m, "USD");
+        var settleResponse = await _client.PostAsync($"/payments/{created.Id}/settle", null);
+        Assert.Equal(HttpStatusCode.OK, settleResponse.StatusCode);
+        var settled = await settleResponse.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+        Assert.Equal(PaymentState.Captured, settled!.State);
+        
+        var events = await _client.GetFromJsonAsync<List<JsonElement>>($"/payments/{created.Id}/events", JsonOptions);
+        Assert.Equal(["PaymentCreated", "PaymentAuthorized", "PaymentCaptured"],
+        events!.Select(e => e.GetProperty("eventType").GetString()!));
+    }
+    [Fact]
+    public async Task Settle_BankFailure_CompensatesToFailed()
+    {
+        var created = await CreatePaymentAsync(100m, "USD");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/payments/{created.Id}/settle");
+        request.Headers.Add("X-Simulate-Failure", "true");
+
+        var settleResponse = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, settleResponse.StatusCode);
+
+        var events = await _client.GetFromJsonAsync<List<JsonElement>>($"/payments/{created.Id}/events", JsonOptions);
+        Assert.Equal(["PaymentCreated", "PaymentAuthorized", "PaymentFailed"],
+            events!.Select(e => e.GetProperty("eventType").GetString()!));
+    }
+
+    private async Task<PaymentResponse> CreatePaymentAsync(decimal amount, string currency)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/payments")
+        {
+            Content = JsonContent.Create(new CreatePaymentRequest(amount, currency))
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+        var response = await _client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions))!;
+    }
+}
+===== tests/Stoa.Tests/StateMachineTests.cs =====
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Stoa.Api.Api;
+using Stoa.Api.Domain;
+
+namespace Stoa.Tests;
+
+// Tests for payment state machine rules (domain unit tests + HTTP endpoint integration tests).
+public sealed class StateMachineTests : IClassFixture<TestApiFactory>
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly HttpClient _client;
+
+    public StateMachineTests(TestApiFactory factory)
+    {
+        _client = factory.CreateClient();
+    }
+
+    // Domain transition table tests
+    [Theory]
+    [InlineData(PaymentState.Created, PaymentAction.Authorize, PaymentState.Authorized)]
+    [InlineData(PaymentState.Created, PaymentAction.Fail, PaymentState.Failed)]
+    [InlineData(PaymentState.Authorized, PaymentAction.Capture, PaymentState.Captured)]
+    [InlineData(PaymentState.Authorized, PaymentAction.Fail, PaymentState.Failed)]
+    public void TryTransition_ValidTransitions_ReturnExpectedNextState(
+        PaymentState current,
+        PaymentAction action,
+        PaymentState expectedNext)
+    {
+        var allowed = PaymentStateMachine.TryTransition(current, action, out var nextState);
+
+        Assert.True(allowed);
+        Assert.Equal(expectedNext, nextState);
+    }
+
+    [Theory]
+    [InlineData(PaymentState.Created, PaymentAction.Capture)]
+    [InlineData(PaymentState.Authorized, PaymentAction.Authorize)]
+    [InlineData(PaymentState.Captured, PaymentAction.Authorize)]
+    [InlineData(PaymentState.Captured, PaymentAction.Capture)]
+    [InlineData(PaymentState.Captured, PaymentAction.Fail)]
+    [InlineData(PaymentState.Failed, PaymentAction.Authorize)]
+    [InlineData(PaymentState.Failed, PaymentAction.Capture)]
+    [InlineData(PaymentState.Failed, PaymentAction.Fail)]
+    public void TryTransition_IllegalTransitions_ReturnFalse(PaymentState current, PaymentAction action)
+    {
+        var allowed = PaymentStateMachine.TryTransition(current, action, out _);
+
+        Assert.False(allowed);
+    }
+
+    // HTTP endpoint transition tests
+    [Fact]
+    public async Task PostAction_AuthorizeThenCapture_TransitionsToCaptured()
+    {
+        var payment = await CreatePaymentAsync(100m, "USD");
+
+        var authResponse = await _client.PostAsync($"/payments/{payment.Id}/authorize", null);
+        Assert.Equal(HttpStatusCode.OK, authResponse.StatusCode);
+        var authorized = await authResponse.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+        Assert.Equal(PaymentState.Authorized, authorized!.State);
+
+        var captureResponse = await _client.PostAsync($"/payments/{payment.Id}/capture", null);
+        Assert.Equal(HttpStatusCode.OK, captureResponse.StatusCode);
+        var captured = await captureResponse.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions);
+        Assert.Equal(PaymentState.Captured, captured!.State);
+    }
+
+    [Fact]
+    public async Task PostAction_CaptureBeforeAuthorize_Returns409Conflict()
+    {
+        var payment = await CreatePaymentAsync(50m, "USD");
+
+        var response = await _client.PostAsync($"/payments/{payment.Id}/capture", null);
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAction_AfterTerminalState_Returns409Conflict()
+    {
+        var payment = await CreatePaymentAsync(50m, "USD");
+
+        var failResponse = await _client.PostAsync($"/payments/{payment.Id}/fail", null);
+        Assert.Equal(HttpStatusCode.OK, failResponse.StatusCode);
+
+        var retryAuth = await _client.PostAsync($"/payments/{payment.Id}/authorize", null);
+        Assert.Equal(HttpStatusCode.Conflict, retryAuth.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAction_UnknownPayment_Returns404NotFound()
+    {
+        var response = await _client.PostAsync($"/payments/{Guid.NewGuid()}/authorize", null);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAction_UnknownAction_Returns400BadRequest()
+    {
+        var payment = await CreatePaymentAsync(25m, "USD");
+
+        var response = await _client.PostAsync($"/payments/{payment.Id}/refund", null);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    private async Task<PaymentResponse> CreatePaymentAsync(decimal amount, string currency)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/payments")
+        {
+            Content = JsonContent.Create(new CreatePaymentRequest(amount, currency))
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+        var response = await _client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<PaymentResponse>(JsonOptions))!;
+    }
+}
+
+===== tests/Stoa.Tests/Stoa.Tests.csproj =====
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Stoa.Api\Stoa.Api.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>
+
+
+===== tests/Stoa.Tests/TestApiFactory.cs =====
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+
+namespace Stoa.Tests;
+
+// Give each integration test class it's own clean temp SQLite database.
+public sealed class TestApiFactory : WebApplicationFactory<Program>, IDisposable
+{
+    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"stoa-test-{Guid.NewGuid():N}.db");
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureAppConfiguration((_, config) => 
+        {
+            config.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Payments"] = $"Data Source = {_dbPath}"
+            });
+        });
+    }
+    public new void Dispose()
+    {
+        base.Dispose();
+        foreach (var suffix in new[] { "", "-wal", "-shm"})
+        {
+            var path = _dbPath + suffix;
+            if(File.Exists(path)) File.Delete(path);
+        }
+    }
+}

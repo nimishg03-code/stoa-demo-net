@@ -1,7 +1,5 @@
 namespace Stoa.Api.Api;
 using Stoa.Api.Domain;
-// HTTP request and response contracts.
-// TODO: Define CreatePaymentRequest (Amount, Currency) and PaymentResponse DTOs.
 
 public sealed record CreatePaymentRequest(decimal Amount, string Currency);
 
