@@ -27,3 +27,18 @@
 - **Alternative:** Periodic state snapshots every N events.
 - **Trade-off:** Simple (KISS) and bug-free because payment streams are tiny (2–4 events); snapshots can be added later if aggregate streams ever grow long.
 
+
+## 6. Synchronous CQRS Read-Model Projection
+- **Chose:** Update `payment_read_model` inside the same SQLite transaction that appends to `payment_events` (`ON CONFLICT(payment_id) DO UPDATE`).
+- **Alternative:** Asynchronous projection via a background worker / outbox / message broker.
+- **Trade-off:** Guarantees strong immediate consistency (`GET /payments/{id}` reflects writes instantly) and keeps the architecture simple for a single-node service; at higher write scale, async projections decouple write latency from read updates at the cost of eventual consistency.
+
+## 7. 2-Step Settlement Saga With Explicit Compensation
+- **Chose:** `PaymentSettlementSaga` performs Step 1 (`Authorize` in DB), calls `IBankingRailClient` **outside** any DB transaction, then executes Step 2 (`Capture`) or compensates (`Fail`).
+- **Alternative:** Holding a database transaction open across the external HTTP call, or distributed 2-phase commit (2PC).
+- **Trade-off:** Avoids holding DB locks during slow/flaky network calls and keeps failure recovery explicit and auditable (`PaymentCreated → PaymentAuthorized → PaymentFailed`), at the cost of transient intermediate states (`Authorized`) and needing idempotent compensation.
+
+## 8. SQLite `BEGIN IMMEDIATE` vs. PostgreSQL `ON CONFLICT`
+- **Chose:** `connection.BeginTransaction(deferred: false)` (`BEGIN IMMEDIATE`) in `Microsoft.Data.Sqlite` so concurrent writers serialize cleanly on `busy_timeout = 5000` instead of failing on deferred read→write lock upgrades.
+- **Alternative:** `IsolationLevel.Serializable` (which still issues `BEGIN DEFERRED` in `Microsoft.Data.Sqlite`).
+- **Trade-off:** Eliminates race-condition `500` errors on single-file SQLite; in production PostgreSQL, we would switch to `READ COMMITTED` with `INSERT ... ON CONFLICT (key) DO NOTHING` (or catch unique-violation `23505`) so requests with *different* keys run in parallel with zero global locking.

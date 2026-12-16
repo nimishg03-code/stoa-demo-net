@@ -8,3 +8,4 @@ obj/
 *.db-shm
 .DS_Store
 .vs/
+codebase.txt
